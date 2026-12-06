@@ -44,7 +44,10 @@ EOF
 [ -z "$MODEL" ] && MODEL="Claude"
 case "$CTX_USED" in ''|*[!0-9]*) CTX_USED=0 ;; esac
 case "$CTX_SIZE" in ''|*[!0-9]*|0) CTX_SIZE=200000 ;; esac
-case "$CTX_PCT" in ''|*[!0-9]*) CTX_PCT=$(( CTX_USED * 100 / CTX_SIZE )) ;; esac
+# Claude Code sends the context percent from its first response on. Until
+# then the script works it out against the full window.
+PCT_FROM_CLAUDE=1
+case "$CTX_PCT" in ''|*[!0-9]*) PCT_FROM_CLAUDE=0; CTX_PCT=$(( CTX_USED * 100 / CTX_SIZE )) ;; esac
 case "$FIVE_PCT" in *[!0-9]*) FIVE_PCT="" ;; esac
 case "$SEVEN_PCT" in *[!0-9]*) SEVEN_PCT="" ;; esac
 
@@ -106,6 +109,38 @@ snapshot_is_newer() {
     [ "$3" -gt "$1" ]
 }
 
+# percent_of <tokens> <window>: tokens as a whole percent of the window,
+# rounded half up like Claude Code. Adding half the divisor makes the integer
+# division round instead of truncate.
+percent_of() {
+    printf '%d' $(( ($1 * 200 + $2) / ($2 * 2) ))
+}
+
+# compact_window <tokens> <percent> <full window>: the window Claude Code's
+# context percent is measured against. Since v2.1.336 that is the
+# auto-compact window (400k on a 1M model left on auto), which the JSON does
+# not send. The percent is a whole number, so working back from it gives a
+# range: this picks the roundest size that gives back the same percent,
+# trying the full window, then the nearest multiple of 100k, 10k and 1k, and
+# falls back to the full window. Under about 15k tokens it can be off by 100k.
+compact_window() {
+    local tokens=$1 percent=$2 full=$3 estimate step candidate
+    if [ "$percent" -le 0 ] || [ "$(percent_of "$tokens" "$full")" -eq "$percent" ]; then
+        printf '%d' "$full"
+        return
+    fi
+    estimate=$(( tokens * 100 / percent ))
+    for step in 100000 10000 1000; do
+        candidate=$(( (estimate + step / 2) / step * step ))
+        if [ "$candidate" -gt 0 ] && [ "$candidate" -le "$full" ] &&
+           [ "$(percent_of "$tokens" "$candidate")" -eq "$percent" ]; then
+            printf '%d' "$candidate"
+            return
+        fi
+    done
+    printf '%d' "$full"
+}
+
 SEP="  ${DIM}│${RESET}  "
 
 # ---------------------------------------------------------------------------
@@ -115,7 +150,10 @@ SEP="  ${DIM}│${RESET}  "
 MODEL_TEXT="${BOLD}${MODEL}${RESET}"
 [ -n "$EFFORT" ] && MODEL_TEXT="${MODEL_TEXT} ${DIM}${EFFORT}${RESET}"
 
-if [ "$CTX_SIZE" -ge 1000000 ]; then SIZE_TEXT="$(( CTX_SIZE / 1000000 ))M"; else SIZE_TEXT="$(( CTX_SIZE / 1000 ))k"; fi
+# The label shows the window the percent is measured against.
+CTX_WINDOW=$CTX_SIZE
+[ "$PCT_FROM_CLAUDE" -eq 1 ] && CTX_WINDOW=$(compact_window "$CTX_USED" "$CTX_PCT" "$CTX_SIZE")
+if [ "$CTX_WINDOW" -ge 1000000 ]; then SIZE_TEXT="$(( CTX_WINDOW / 1000000 ))M"; else SIZE_TEXT="$(( CTX_WINDOW / 1000 ))k"; fi
 CTX_TEXT="$(gauge ctx "$CTX_PCT") ${DIM}$(( CTX_USED / 1000 ))k/${SIZE_TEXT}${RESET}"
 
 GIT_TEXT=""
